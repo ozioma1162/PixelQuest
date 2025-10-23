@@ -1,30 +1,191 @@
+;; PixelQuest - In-Game Asset Management System
+(define-constant game-master tx-sender)
+(define-constant access-denied (err u100))
+(define-constant asset-unavailable (err u101))
+(define-constant transaction-failed (err u102))
+(define-constant invalid-price (err u103))
+(define-constant invalid-amount (err u104))
+(define-constant fee-error (err u105))
+(define-constant conversion-failed (err u106))
+(define-constant same-player (err u107))
+(define-constant storage-full (err u108))
+(define-constant limit-exceeded (err u109))
+(define-constant quest-active (err u110))
+(define-constant achievement-missing (err u111))
+(define-constant achievement-exists (err u112))
+(define-constant reward-failed (err u113))
 
-;; title: gaming
-;; version:
-;; summary:
-;; description:
+(define-data-var gem-value uint u100)
+(define-data-var player-max-storage uint u10000)
+(define-data-var platform-fee uint u5)
+(define-data-var exchange-rate uint u90)
+(define-data-var max-circulation uint u1000000)
+(define-data-var total-gems uint u0)
+(define-data-var quest-multiplier uint u10)
+(define-data-var achievement-bonus uint u50)
 
-;; traits
-;;
+(define-map player-gems principal uint)
+(define-map player-gold principal uint)
+(define-map marketplace-listings {seller: principal} {quantity: uint, price: uint})
+(define-map active-quests principal {gems: uint, started: uint})
+(define-map player-achievements principal bool)
+(define-map player-level principal uint)
+(define-map locked-assets principal {gems: uint, unlock: uint})
 
-;; token definitions
-;;
+(define-private (compute-fee (amount uint))
+  (/ (* amount (var-get platform-fee)) u100))
 
-;; constants
-;;
+(define-private (compute-conversion (gems uint))
+  (/ (* gems (var-get gem-value) (var-get exchange-rate)) u100))
 
-;; data vars
-;;
+(define-private (adjust-circulation (change int))
+  (let ((current (var-get total-gems))
+        (new-total (if (< change 0) (if (>= current (to-uint (- 0 change)))
+                 (- current (to-uint (- 0 change))) u0) (+ current (to-uint change)))))
+    (asserts! (<= new-total (var-get max-circulation)) storage-full)
+    (var-set total-gems new-total) (ok true)))
 
-;; data maps
-;;
+(define-public (update-gem-value (value uint))
+  (begin (asserts! (is-eq tx-sender game-master) access-denied)
+    (asserts! (> value u0) invalid-price) (var-set gem-value value) (ok true)))
 
-;; public functions
-;;
+(define-public (update-platform-fee (rate uint))
+  (begin (asserts! (is-eq tx-sender game-master) access-denied)
+    (asserts! (<= rate u100) fee-error) (var-set platform-fee rate) (ok true)))
 
-;; read only functions
-;;
+(define-public (update-exchange-rate (rate uint))
+  (begin (asserts! (is-eq tx-sender game-master) access-denied)
+    (asserts! (<= rate u100) fee-error) (var-set exchange-rate rate) (ok true)))
 
-;; private functions
-;;
+(define-public (update-circulation-limit (limit uint))
+  (begin (asserts! (is-eq tx-sender game-master) access-denied)
+    (asserts! (>= limit (var-get total-gems)) limit-exceeded)
+    (var-set max-circulation limit) (ok true)))
 
+(define-public (list-gems (quantity uint) (price uint))
+  (let ((balance (default-to u0 (map-get? player-gems tx-sender)))
+        (listed (get quantity (default-to {quantity: u0, price: u0} 
+         (map-get? marketplace-listings {seller: tx-sender})))) (combined (+ quantity listed)))
+    (asserts! (> quantity u0) invalid-amount) (asserts! (> price u0) invalid-price)
+    (asserts! (>= balance combined) asset-unavailable) (try! (adjust-circulation (to-int quantity)))
+    (map-set marketplace-listings {seller: tx-sender} {quantity: combined, price: price}) (ok true)))
+
+(define-public (unlist-gems (quantity uint))
+  (let ((listed (get quantity (default-to {quantity: u0, price: u0} 
+         (map-get? marketplace-listings {seller: tx-sender})))))
+    (asserts! (>= listed quantity) asset-unavailable) (try! (adjust-circulation (to-int (- quantity))))
+    (map-set marketplace-listings {seller: tx-sender} {quantity: (- listed quantity),
+      price: (get price (default-to {quantity: u0, price: u0} 
+      (map-get? marketplace-listings {seller: tx-sender})))}) (ok true)))
+
+(define-public (purchase-gems (seller principal) (quantity uint))
+  (let ((listing (default-to {quantity: u0, price: u0} (map-get? marketplace-listings {seller: seller})))
+        (cost (* quantity (get price listing))) (fee (compute-fee cost))
+        (total-cost (+ cost fee)) (seller-balance (default-to u0 (map-get? player-gems seller)))
+        (buyer-gold (default-to u0 (map-get? player-gold tx-sender)))
+        (seller-gold (default-to u0 (map-get? player-gold seller)))
+        (master-gold (default-to u0 (map-get? player-gold game-master))))
+    (asserts! (not (is-eq tx-sender seller)) same-player)
+    (asserts! (> quantity u0) invalid-amount)
+    (asserts! (>= (get quantity listing) quantity) asset-unavailable)
+    (asserts! (>= seller-balance quantity) asset-unavailable)
+    (asserts! (>= buyer-gold total-cost) asset-unavailable)
+    (map-set player-gems seller (- seller-balance quantity))
+    (map-set marketplace-listings {seller: seller} {quantity: (- (get quantity listing) quantity), price: (get price listing)})
+    (map-set player-gold tx-sender (- buyer-gold total-cost))
+    (map-set player-gems tx-sender (+ (default-to u0 (map-get? player-gems tx-sender)) quantity))
+    (map-set player-gold seller (+ seller-gold cost))
+    (map-set player-gold game-master (+ master-gold fee))
+    (map-set player-level seller (+ (default-to u0 (map-get? player-level seller)) u1)) (ok true)))
+
+(define-public (convert-to-gold (quantity uint))
+  (let ((balance (default-to u0 (map-get? player-gems tx-sender)))
+        (gold (compute-conversion quantity))
+        (master-gold (default-to u0 (map-get? player-gold game-master))))
+    (asserts! (> quantity u0) invalid-amount) (asserts! (>= balance quantity) asset-unavailable)
+    (asserts! (>= master-gold gold) conversion-failed)
+    (map-set player-gems tx-sender (- balance quantity))
+    (map-set player-gold tx-sender (+ (default-to u0 (map-get? player-gold tx-sender)) gold))
+    (map-set player-gold game-master (- master-gold gold))
+    (map-set player-gems game-master (+ (default-to u0 (map-get? player-gems game-master)) quantity))
+    (try! (adjust-circulation (to-int (- quantity)))) (ok true)))
+
+(define-public (start-quest (quantity uint))
+  (let ((balance (default-to u0 (map-get? player-gems tx-sender)))
+        (in-quest (get gems (default-to {gems: u0, started: u0} (map-get? active-quests tx-sender)))))
+    (asserts! (> quantity u0) invalid-amount) (asserts! (>= balance quantity) asset-unavailable)
+    (map-set player-gems tx-sender (- balance quantity))
+    (map-set active-quests tx-sender {gems: (+ in-quest quantity), started: block-height}) (ok true)))
+
+(define-public (complete-quest (quantity uint))
+  (let ((quest (default-to {gems: u0, started: u0} (map-get? active-quests tx-sender)))
+        (in-quest (get gems quest)) (duration (- block-height (get started quest)))
+        (reward (/ (* quantity (var-get quest-multiplier) duration) u10000))
+        (master-gold (default-to u0 (map-get? player-gold game-master))))
+    (asserts! (> quantity u0) invalid-amount) (asserts! (>= in-quest quantity) asset-unavailable)
+    (asserts! (>= master-gold reward) reward-failed)
+    (map-set active-quests tx-sender {gems: (- in-quest quantity), started: block-height})
+    (map-set player-gems tx-sender (+ (default-to u0 (map-get? player-gems tx-sender)) quantity))
+    (map-set player-gold tx-sender (+ (default-to u0 (map-get? player-gold tx-sender)) reward))
+    (map-set player-gold game-master (- master-gold reward)) (ok true)))
+
+(define-public (lock-gems (quantity uint) (blocks uint))
+  (let ((balance (default-to u0 (map-get? player-gems tx-sender)))
+        (locked (get gems (default-to {gems: u0, unlock: u0} (map-get? locked-assets tx-sender)))))
+    (asserts! (> quantity u0) invalid-amount) (asserts! (> blocks u0) invalid-amount)
+    (asserts! (>= balance quantity) asset-unavailable) (map-set player-gems tx-sender (- balance quantity))
+    (map-set locked-assets tx-sender {gems: (+ locked quantity), unlock: (+ block-height blocks)}) (ok true)))
+
+(define-public (unlock-gems)
+  (let ((locked-data (default-to {gems: u0, unlock: u0} (map-get? locked-assets tx-sender)))
+        (locked (get gems locked-data)) (unlock-time (get unlock locked-data)))
+    (asserts! (>= block-height unlock-time) quest-active)
+    (asserts! (> locked u0) invalid-amount)
+    (map-set player-gems tx-sender (+ (default-to u0 (map-get? player-gems tx-sender)) locked))
+    (map-set locked-assets tx-sender {gems: u0, unlock: u0}) (ok true)))
+
+(define-public (grant-achievement (player principal))
+  (begin (asserts! (is-eq tx-sender game-master) access-denied)
+    (asserts! (not (default-to false (map-get? player-achievements player))) achievement-exists)
+    (map-set player-achievements player true)
+    (map-set player-level player (+ (default-to u0 (map-get? player-level player)) u100))
+    (map-set player-gold player (+ (default-to u0 (map-get? player-gold player)) (var-get achievement-bonus))) (ok true)))
+
+(define-public (transfer-gems (recipients (list 10 {player: principal, quantity: uint})))
+  (let ((balance (default-to u0 (map-get? player-gems tx-sender)))
+        (total (fold + (map get-quantity recipients) u0)))
+    (asserts! (>= balance total) asset-unavailable)
+    (map-set player-gems tx-sender (- balance total)) (ok (map execute-transfer recipients))))
+
+(define-private (get-quantity (transfer {player: principal, quantity: uint})) (get quantity transfer))
+
+(define-private (execute-transfer (transfer {player: principal, quantity: uint}))
+  (let ((player (get player transfer)) (quantity (get quantity transfer))
+        (current (default-to u0 (map-get? player-gems player))))
+    (map-set player-gems player (+ current quantity)) true))
+
+(define-read-only (get-gem-value) (ok (var-get gem-value)))
+(define-read-only (get-platform-fee) (ok (var-get platform-fee)))
+(define-read-only (get-exchange-rate) (ok (var-get exchange-rate)))
+(define-read-only (get-player-gems (player principal)) (ok (default-to u0 (map-get? player-gems player))))
+(define-read-only (get-player-gold (player principal)) (ok (default-to u0 (map-get? player-gold player))))
+(define-read-only (get-listing (seller principal)) (ok (default-to {quantity: u0, price: u0} (map-get? marketplace-listings {seller: seller}))))
+(define-read-only (get-max-storage) (ok (var-get player-max-storage)))
+(define-read-only (get-total-gems) (ok (var-get total-gems)))
+(define-read-only (get-max-circulation) (ok (var-get max-circulation)))
+(define-read-only (get-quest-status (player principal)) (ok (default-to {gems: u0, started: u0} (map-get? active-quests player))))
+(define-read-only (get-locked-gems (player principal)) (ok (default-to {gems: u0, unlock: u0} (map-get? locked-assets player))))
+(define-read-only (get-player-level (player principal)) (ok (default-to u0 (map-get? player-level player))))
+(define-read-only (has-achievement (player principal)) (ok (default-to false (map-get? player-achievements player))))
+
+(define-public (set-max-storage (capacity uint))
+  (begin (asserts! (is-eq tx-sender game-master) access-denied)
+    (asserts! (> capacity u0) invalid-amount) (var-set player-max-storage capacity) (ok true)))
+
+(define-public (set-quest-multiplier (multiplier uint))
+  (begin (asserts! (is-eq tx-sender game-master) access-denied)
+    (asserts! (<= multiplier u100) fee-error) (var-set quest-multiplier multiplier) (ok true)))
+
+(define-public (set-achievement-bonus (bonus uint))
+  (begin (asserts! (is-eq tx-sender game-master) access-denied)
+    (asserts! (> bonus u0) invalid-amount) (var-set achievement-bonus bonus) (ok true)))
